@@ -93,6 +93,7 @@ import {
   type GuestData,
   type ResolvedDocument,
 } from "@/lib/engine";
+import { zonedLocalToInstant } from "@/lib/engine/formatters";
 import { migrateDocument, parseDocumentOrThrow, type CanonicalDocument } from "@/lib/schema";
 import {
   guestNameSchema,
@@ -1239,55 +1240,110 @@ export function extractGroomBrideNames(data: Record<string, unknown>, fallbackTi
   return undefined;
 }
 
-export function extractEventDateFormatted(data: Record<string, unknown>): string | undefined {
-  const direct =
-    (typeof data["event_date_formatted"] === "string" && data["event_date_formatted"].trim()) ||
-    (typeof data["event_date"] === "string" && data["event_date"].trim()) ||
-    (typeof data["tanggal_acara"] === "string" && data["tanggal_acara"].trim()) ||
-    (typeof data["waktu_acara"] === "string" && data["waktu_acara"].trim()) ||
-    (typeof data["acara_tanggal"] === "string" && data["acara_tanggal"].trim()) ||
-    (typeof data["acara_waktu"] === "string" && data["acara_waktu"].trim()) ||
-    (typeof data["tgl_acara"] === "string" && data["tgl_acara"].trim()) ||
-    (typeof data["tanggal_pelaksanaan"] === "string" && data["tanggal_pelaksanaan"].trim()) ||
-    (typeof data["waktu_pelaksanaan"] === "string" && data["waktu_pelaksanaan"].trim()) ||
-    (typeof data["tanggal_aqiqah"] === "string" && data["tanggal_aqiqah"].trim()) ||
-    (typeof data["tanggal_tasyakuran"] === "string" && data["tanggal_tasyakuran"].trim()) ||
-    (typeof data["event.date"] === "string" && data["event.date"].trim()) ||
-    (typeof data["event.ceremony.date"] === "string" && data["event.ceremony.date"].trim()) ||
-    (typeof data["event.reception.date"] === "string" && data["event.reception.date"].trim()) ||
-    (typeof data["hari_tanggal"] === "string" && data["hari_tanggal"].trim()) ||
-    (typeof data["tanggal_resepsi"] === "string" && data["tanggal_resepsi"].trim()) ||
-    (typeof data["tanggal_akad"] === "string" && data["tanggal_akad"].trim()) ||
-    (typeof data["resepsi_date"] === "string" && data["resepsi_date"].trim()) ||
-    (typeof data["akad_date"] === "string" && data["akad_date"].trim()) ||
-    (typeof data["wedding_date"] === "string" && data["wedding_date"].trim()) ||
-    (typeof data["tanggal"] === "string" && data["tanggal"].trim()) ||
-    (typeof data["waktu"] === "string" && data["waktu"].trim()) ||
-    (typeof data["date"] === "string" && data["date"].trim()) ||
-    "";
+const PRIORITY_EVENT_DATE_KEYS = [
+  "event_date_formatted",
+  "event.datetime",
+  "event_date",
+  "tanggal_acara",
+  "waktu_acara",
+  "acara_tanggal",
+  "acara_waktu",
+  "tgl_acara",
+  "tanggal_pelaksanaan",
+  "waktu_pelaksanaan",
+  "tanggal_aqiqah",
+  "tanggal_tasyakuran",
+  "event.date",
+  "event.ceremony.date",
+  "event.reception.date",
+  "hari_tanggal",
+  "tanggal_resepsi",
+  "tanggal_akad",
+  "resepsi_date",
+  "akad_date",
+  "wedding_date",
+  "tanggal",
+  "waktu",
+  "date",
+] as const;
 
-  let dateStr = direct;
-  if (!dateStr) {
+function extractRawDateCandidate(val: unknown): { dateStr: string; timeZone?: string } | undefined {
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    return trimmed ? { dateStr: trimmed } : undefined;
+  }
+  if (typeof val === "object" && val !== null && "local" in val) {
+    const localVal = (val as { local?: unknown }).local;
+    if (typeof localVal === "string" && localVal.trim()) {
+      const tzVal = (val as { timeZone?: unknown }).timeZone;
+      return {
+        dateStr: localVal.trim(),
+        timeZone: typeof tzVal === "string" && tzVal.trim() ? tzVal.trim() : undefined,
+      };
+    }
+  }
+  return undefined;
+}
+
+export function extractEventDateFormatted(
+  data: Record<string, unknown>,
+  document?: CanonicalDocument,
+): string | undefined {
+  let candidate: { dateStr: string; timeZone?: string } | undefined;
+
+  for (const key of PRIORITY_EVENT_DATE_KEYS) {
+    candidate = extractRawDateCandidate(data[key]);
+    if (candidate) break;
+  }
+
+  if (!candidate) {
     for (const [key, val] of Object.entries(data)) {
-      if (typeof val === "string" && val.trim().length > 0) {
-        // Exclude birth dates (e.g. tanggal_lahir, birth_date, tgl_lahir) and system timestamps
-        if (
-          /date|tanggal|tgl|waktu/i.test(key) &&
-          !/lahir|birth|dob|created|updated|deleted|expired|publish/i.test(key)
-        ) {
-          dateStr = val.trim();
-          break;
-        }
+      // Exclude birth dates (e.g. tanggal_lahir, birth_date, tgl_lahir) and system timestamps
+      if (
+        /date|tanggal|tgl|waktu/i.test(key) &&
+        !/lahir|birth|dob|created|updated|deleted|expired|publish/i.test(key)
+      ) {
+        candidate = extractRawDateCandidate(val);
+        if (candidate) break;
       }
     }
   }
 
-  if (!dateStr) return undefined;
+  if (!candidate && document?.variables) {
+    for (const key of PRIORITY_EVENT_DATE_KEYS) {
+      const variableDef = document.variables.find((item) => item.key === key);
+      if (variableDef && "default" in variableDef && variableDef.default !== undefined) {
+        candidate = extractRawDateCandidate(variableDef.default);
+        if (candidate) break;
+      }
+    }
+  }
+
+  if (!candidate) return undefined;
+
+  const { dateStr, timeZone } = candidate;
 
   const indonesianMonths =
     /januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember/i;
   if (indonesianMonths.test(dateStr)) {
     return dateStr;
+  }
+
+  if (timeZone) {
+    try {
+      const instant = zonedLocalToInstant(dateStr, timeZone);
+      if (!Number.isNaN(instant)) {
+        return new Intl.DateTimeFormat("id-ID", {
+          weekday: "long",
+          day: "numeric",
+          month: "long",
+          year: "numeric",
+          timeZone,
+        }).format(instant);
+      }
+    } catch {
+      // Fallback to standard Date parsing below
+    }
   }
 
   const parsed = new Date(dateStr);
@@ -1298,6 +1354,7 @@ export function extractEventDateFormatted(data: Record<string, unknown>): string
         day: "numeric",
         month: "long",
         year: "numeric",
+        ...(timeZone ? { timeZone } : {}),
       }).format(parsed);
     } catch {
       return dateStr;
@@ -1488,7 +1545,7 @@ export async function getPublicInvitation(
       }
 
       const groomBrideNames = extractGroomBrideNames(effectiveData, row.title);
-      const eventDateFormatted = extractEventDateFormatted(effectiveData);
+      const eventDateFormatted = extractEventDateFormatted(effectiveData, document);
       const coverPhotoUrl =
         extractCoverPhotoUrl(effectiveData) ||
         extractCoverPhotoUrl(row.data as Record<string, unknown>) ||
@@ -1525,7 +1582,7 @@ export async function getPublicInvitation(
       );
       const effectiveData = row.data || {};
       const groomBrideNames = extractGroomBrideNames(effectiveData, row.title);
-      const eventDateFormatted = extractEventDateFormatted(effectiveData);
+      const eventDateFormatted = extractEventDateFormatted(effectiveData, document);
       const coverPhotoUrl =
         extractCoverPhotoUrl(effectiveData) ||
         extractCoverPhotoFromDocument(document);

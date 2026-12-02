@@ -105,4 +105,39 @@ describe("PublicInvitationPage (Live Preview Route)", () => {
     const coverPhoto = extractCoverPhotoUrl(aqiqahData);
     expect(coverPhoto).toBe("https://example.com/arash.jpg");
   });
+
+  it("extracts and formats event.datetime object (local + timeZone) for invitation metadata", async () => {
+    const { extractEventDateFormatted } = await import("@/features/invitations/service");
+
+    const dataWithDatetime = {
+      "event.datetime": {
+        local: "2026-12-25T09:00",
+        timeZone: "Asia/Jakarta",
+      },
+      waktu: "09.00 WIB",
+    };
+
+    expect(extractEventDateFormatted(dataWithDatetime)).toBe("Jumat, 25 Desember 2026");
+  });
+
+  it("falls back to document.variables default for event.datetime when data has no date keys", async () => {
+    const { extractEventDateFormatted } = await import("@/features/invitations/service");
+
+    const mockDoc = {
+      variables: [
+        {
+          key: "event.datetime",
+          type: "datetime",
+          label: "Waktu Acara",
+          default: {
+            local: "2026-11-28T09:00",
+            timeZone: "Asia/Jakarta",
+          },
+          required: true,
+        },
+      ],
+    } as unknown as Parameters<typeof extractEventDateFormatted>[1];
+
+    expect(extractEventDateFormatted({}, mockDoc)).toBe("Sabtu, 28 November 2026");
+  });
 });
